@@ -9,7 +9,7 @@
 - **WAL 持久性可调**:支持 `sync` 开关——`sync=true` 每条写 fsync(强持久);`sync=false` 仅 flush 落盘时 fsync(语义对齐 LevelDB `sync=false`,吞吐优先)
 - **SSTable**:DataBlock + IndexBlock + Footer 格式,索引常驻内存,点查一次定位数据块
 - **布隆过滤器**:整文件一个过滤器(LevelDB 同款旋转哈希 + delta 步进算法),默认 10 bits/key、理论误判率约 1%,Open 时一次读入内存,无效磁盘 IO 在内存中拦掉
-- **BlockCache**:线程安全 LRU,按字节计费,key 设计为 `(file_number << 32) | block_offset`,Compaction 删文件时按文件驱逐
+- **BlockCache**:线程安全 LRU,按字节计费,条目用 `shared_ptr<const std::string>` 共享(命中不拷数据块),key 设计为 `(file_number << 32) | block_offset`,Compaction 删文件时按文件驱逐
 - **TableCache**:SSTable 句柄缓存(索引 + 布隆常驻),`shared_ptr` 引用计数保证 Compaction 期间前台读不被中断
 - **VersionSet**:Manifest + CURRENT 指针原子切换,崩溃恢复只重放活跃 WAL,避免重复恢复
 - **自动 Compaction**:L0 文件数达阈值(4,对齐 LevelDB `kL0_CompactionTrigger`)时后台自动归并 L0→L1,多路归并去重 + tombstone 清理;与 flush 共用后台线程,手动/自动 compaction 互斥
@@ -129,20 +129,38 @@ db->Delete("hello");
 | `--stride` | 8 | fill 步长;留字典序空隙,让 readmissing 落在已排序 key 区间内 |
 | `--benchmarks` | fillseq,readrandom,readmissing | 逗号分隔,另有 fillrandom |
 | `--db` | /tmp/kv_bench | 数据目录 |
-| `--sync` | 0 | 1 = 每条写 fsync WAL(强持久);0 = flush 落盘时才 fsync |
+| `--sync` | **1** | 1 = 每条写 fsync WAL(强持久);0 = flush 落盘时才 fsync |
 
 ## 压测结果
 
-测试环境:WSL(Ubuntu on Windows,虚拟磁盘),单线程、单客户端;20 万条、value=100B,数据总量约 22MB,全部命中 page cache。**该口径测量的是内存命中下引擎路径(跳表 + 布隆 + 缓存 + 归并)的纯 CPU 效率**,与 LevelDB `db_bench --threads=1` 的默认口径一致,不代表真实磁盘 IO 场景。
+测试环境:WSL2(Ubuntu on Windows,虚拟磁盘),g++ 11.4 `-O2`,单线程、单客户端;20 万条、value=100B,数据总量约 22MB,全部命中 page cache。**该口径测量的是内存命中下引擎路径(跳表 + 布隆 + 缓存 + 归并)的纯 CPU 效率**,与 LevelDB `db_bench --threads=1` 的默认口径一致,不代表真实磁盘 IO 场景。
 
-| Benchmark | 吞吐 | p50 | p99 | 说明 |
+下列数字为**同一次会话内连跑 5 次的中位数**(2026-11-22);单次运行之间波动 ±5~10%,所以只应看量级,不要拿来比较小数点:
+
+| Benchmark | 吞吐(中位数) | p50 | p99 | 说明 |
 |---|---|---|---|---|
-| fillseq(sync=0) | 709,025 ops/s | 0.86 us | 2.75 us | 20 万条顺序写 |
-| readrandom | 590,606 ops/s | 1.69 us | — | 随机读已存在的 key |
-| readmissing | 3,215,640 ops/s | 0.31 us | 1.78 us | 查缺失 key,布隆在内存中拦截 |
-| fillseq(sync=1) | 673.8 ops/s | — | 3.06 ms | 1 万条,每条写后 fsync |
+| fillseq(sync=0) | 670,935 ops/s | 0.88 us | 2.65 us | 20 万条顺序写 |
+| readrandom | 585,489 ops/s | 1.75 us | 3.53 us | 随机读已存在的 key |
+| readmissing | 3,020,864 ops/s | 0.28 us | 1.91 us | 查缺失 key,布隆在内存中拦截 |
+| fillseq(sync=1) | 683.5 ops/s | 1.29 ms | 3.71 ms | 1 万条,每条写后 fsync |
 
-布隆过滤器对照(同样 20 万条,重新灌数据):关闭时 readmissing 801,424 ops/s,开启后 3,215,640 ops/s,**约 4.0 倍**。
+布隆过滤器对照(同样 20 万条,重新灌数据,3 次中位数):关闭时 readmissing **591,158** ops/s,开启后 **3,020,864** ops/s,**约 5.1 倍**。
+
+### BlockCache:两个实测出来的反直觉结论
+
+同样 20 万条、`--bloom_bits=0`(让读真正落到数据块上),**关掉缓存比开着快**:
+
+| 配置 | readmissing | p50 |
+|---|---|---|
+| `--cache=0` | 679,885 ops/s | 1.31 us |
+| `--cache=8388608` | 591,158 ops/s | 1.75 us |
+
+原因有两层,都是量出来的:
+
+1. **命中路径的瓶颈是块内线性扫描,不是拷贝。** 微基准(2.3MB 的表全量驻留缓存、100 万次随机 Get)显示每次命中 **0.47 us**;把"从缓存里拷 4KB 出来"改成 `shared_ptr` 零拷贝后降到 0.45 us——省下的 ~20ns 说明开销在扫描块里那一百多个 entry,而不是拷贝。
+2. **缓存小于工作集时是负优化。** 工作集 22MB、缓存 8MB,每次 miss 都要分配 4KB、插入 LRU、再驱逐一条,这些开销超过了命中省下的那次 `pread`。
+
+所以默认的 `block_cache_capacity = 8MB` 只适合"热数据明显小于总数据"的场景;通用场景要么把容量开到 ≥ 工作集,要么引入准入策略(比如第二次访问才缓存)。
 
 两个口径的含义:
 
@@ -174,17 +192,19 @@ kv_engine/
 
 - 仅 L0/L1 两层,没有更深的 Level 与按层容量调度;写入持续放大时缺少 Write Stall 背压
 - 数据块未压缩(LevelDB 默认 Snappy)
-- BlockCache 为单个全局 LRU(一把锁),未做分片降低锁竞争
+- BlockCache 为单个全局 LRU(一把锁),未做分片;也没有准入策略,小于工作集时实测是负优化(见「压测结果」)
+- 数据块没有 restart points,块内是线性扫描(约 100 entry/块),这是读路径主要的 CPU 开销
 - 布隆过滤器按整文件一个设计(LevelDB 按 2KB key 区间分片,大文件下更省内存)
 - 无 Snapshot 读(sequence number 已具备,未暴露一致性快照)
 - 嵌入式单机库;基于本项目 + 自研 RPC 框架的服务化封装(KvService,双层错误模型)在配套仓库
 
 ## 后续计划
 
-1. L2+ 多层与 Leveled 容量调度、L0 堆积时的 Write Stall 背压
-2. BlockCache 分片 + 数据块 Snappy 压缩
-3. Snapshot 一致性读与迭代器全局视图
-4. 服务化形态下的端到端压测(RPC + KV 全链路)
+1. 数据块 restart points + 块内二分(微基准显示块内线性扫描是读路径主要开销)
+2. L2+ 多层与 Leveled 容量调度、L0 堆积时的 Write Stall 背压
+3. BlockCache 准入策略 + 分片;数据块 Snappy 压缩
+4. Snapshot 一致性读与迭代器全局视图
+5. 服务化形态下的端到端压测(RPC + KV 全链路)
 
 ## 作者
 

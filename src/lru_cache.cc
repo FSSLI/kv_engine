@@ -6,18 +6,23 @@ LRUCache::LRUCache(size_t capacity_bytes)
     : capacity_(capacity_bytes) {
 }
 
-bool LRUCache::Get(uint64_t key, std::string* value) {
+LRUCache::Block LRUCache::GetBlock(uint64_t key) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = index_.find(key);
-    if(it != index_.end()){
-        lru_.splice(lru_.begin(), lru_, it->second);
-        hits_++;
-        *value = it->second->value;
-        return true;
-    }else{
+    if (it == index_.end()) {
         misses_++;
-        return false;
+        return nullptr;
     }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    hits_++;
+    return it->second->block;  // shared_ptr 拷贝:引用计数 +1,不拷数据
+}
+
+bool LRUCache::Get(uint64_t key, std::string* value) {
+    Block block = GetBlock(key);
+    if (!block) return false;
+    *value = *block;
+    return true;
 }
 
 void LRUCache::EraseUnlocked(std::list<Node>::iterator it) {
@@ -26,21 +31,32 @@ void LRUCache::EraseUnlocked(std::list<Node>::iterator it) {
     lru_.erase(it);
 }
 
-void LRUCache::Put(uint64_t key, const std::string& value) {
+void LRUCache::Put(uint64_t key, Block block) {
+    if (!block) return;
+
     std::lock_guard<std::mutex> lock(mutex_);
-    size_t charge = value.size();
+    const size_t charge = block->size();
+
+    // 单条比整个缓存还大:直接不缓存,既不报错也不会驱逐死循环
     if (charge > capacity_) return;
 
+    // 覆盖语义:先把旧条目(及其 charge)清掉,再按新值走正常插入
     auto it = index_.find(key);
-    if(it != index_.end()){
+    if (it != index_.end()) {
         EraseUnlocked(it->second);
     }
+
     while (usage_ + charge > capacity_ && !lru_.empty()) {
         EraseUnlocked(--lru_.end());
     }
-    lru_.push_front({key, value, charge});
+
+    lru_.push_front({key, std::move(block), charge});
     index_[key] = lru_.begin();
     usage_ += charge;
+}
+
+void LRUCache::Put(uint64_t key, const std::string& value) {
+    Put(key, std::make_shared<const std::string>(value));
 }
 
 void LRUCache::EvictFile(uint64_t file_number) {

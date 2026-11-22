@@ -87,7 +87,9 @@ public:
         void SeekInBlock(const Slice& target);
 
         const SSTable* table_;
-        std::string block_data_;
+        // BlockCache 命中只做引用计数++,不拷数据块。
+        // entries_ 里的 Slice 指向 *block_data_,所以这块必须由迭代器保活。
+        std::shared_ptr<const std::string> block_data_;
         struct Entry {
             Slice key;
             Slice value;

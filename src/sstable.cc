@@ -476,16 +476,23 @@ Status SSTable::Get(const Slice& key, std::string* value) const {
     // BlockCache:同一个数据块只读一次磁盘,之后命中内存。
     // key = (file_number << 32) | block_offset,file_number 单调递增
     // 不复用,旧文件的 key 不会被新文件误命中。
-    std::string block_data;
+    // 命中时只拿 shared_ptr(引用计数 +1),不再整块拷贝
+    std::shared_ptr<const std::string> block;
     uint64_t cache_key = MakeBlockCacheKey(file_number_, offset);
-    if (block_cache_ && block_cache_->Get(cache_key, &block_data)) {
+    if (block_cache_) {
+        block = block_cache_->GetBlock(cache_key);
+    }
+    if (block) {
         DEBUG_LOG("BlockCache hit: file=%lu offset=%lu", file_number_, offset);
     } else {
-        s = ReadAt(offset, static_cast<size_t>(size), &block_data);
+        auto fresh = std::make_shared<std::string>();
+        s = ReadAt(offset, static_cast<size_t>(size), fresh.get());
         if (!s.ok()) return s;
-        if (block_cache_) block_cache_->Put(cache_key, block_data);
+        block = fresh;  // shared_ptr<string> -> shared_ptr<const string>
+        if (block_cache_) block_cache_->Put(cache_key, block);
     }
 
+    const std::string& block_data = *block;
     uint32_t num_entries = DecodeFixed32(block_data.data());
     const char* ptr = block_data.data() + 4;
     const char* end = block_data.data() + block_data.size();
@@ -654,20 +661,24 @@ Status SSTable::Iterator::LoadBlock(uint64_t offset, uint64_t size) {
 
     // 与 Get 共用同一份 BlockCache:归并/全表扫描同样吃缓存
     uint64_t cache_key = MakeBlockCacheKey(table_->file_number_, offset);
-    bool hit = false;
+    std::shared_ptr<const std::string> block;
     if (table_->block_cache_) {
-        hit = table_->block_cache_->Get(cache_key, &block_data_);
+        block = table_->block_cache_->GetBlock(cache_key);
     }
-    if (!hit) {
-        Status s = table_->ReadAt(offset, static_cast<size_t>(size), &block_data_);
+    if (!block) {
+        auto fresh = std::make_shared<std::string>();
+        Status s = table_->ReadAt(offset, static_cast<size_t>(size), fresh.get());
         if (!s.ok()) return s;
-        if (table_->block_cache_) table_->block_cache_->Put(cache_key, block_data_);
+        block = fresh;
+        if (table_->block_cache_) table_->block_cache_->Put(cache_key, block);
     }
 
+    // 先清掉旧 entries_(它们的 Slice 指向上一块),再换块
     entries_.clear();
-    uint32_t num_entries = DecodeFixed32(block_data_.data());
-    const char* ptr = block_data_.data() + 4;
-    const char* end = block_data_.data() + block_data_.size();
+    block_data_ = block;
+    uint32_t num_entries = DecodeFixed32(block_data_->data());
+    const char* ptr = block_data_->data() + 4;
+    const char* end = block_data_->data() + block_data_->size();
 
     for (uint32_t i = 0; i < num_entries; ++i) {
         if (ptr + 4 > end) break;

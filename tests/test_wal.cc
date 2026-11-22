@@ -56,7 +56,9 @@ void TestBasicAppend() {
         assert(batch.Count() == 1);
         
         // 应该结束了
-        assert(!wal->ReadNext(&seq, &batch));
+        bool eof = !wal->ReadNext(&seq, &batch);
+        assert(eof);
+        (void)eof;  // Release 下 assert 被编译掉,显式标记一次使用
     }
     
     std::cout << "  PASS: basic append and read" << std::endl;
@@ -80,7 +82,9 @@ void TestEmptyWAL() {
         
         uint64_t seq;
         WriteBatch batch;
-        assert(!wal->ReadNext(&seq, &batch));
+        bool eof = !wal->ReadNext(&seq, &batch);
+        assert(eof);
+        (void)eof;
     }
     
     std::cout << "  PASS: empty WAL" << std::endl;
@@ -118,7 +122,7 @@ void TestMultipleRecords() {
         int count = 0;
         
         while (wal->ReadNext(&seq, &batch)) {
-            assert(seq == count + 1);
+            assert(seq == static_cast<uint64_t>(count + 1));
             assert(batch.Count() == 1);
             count++;
         }

@@ -140,6 +140,23 @@ void TestLargeBatch() {
     std::cout << "  PASS: large batch (1000 records)" << std::endl;
 }
 
+// 测试 7:长度不足的输入必须被拒绝,不能越界读
+// 修复前最小长度只查 12:src.size() 为 12~19 时 body_size < 12,
+// Deserialize 里的 DecodeFixed32(body + 8) 会读到 string 末尾之外。
+void TestShortInput() {
+    std::cout << "=== TestShortInput ===" << std::endl;
+
+    uint64_t seq = 0;
+    WriteBatch recovered;
+    for (size_t n = 0; n < 20; ++n) {
+        std::string tiny(n, '\0');
+        Status s = WriteBatch::Deserialize(tiny, &seq, &recovered);
+        assert(s.IsCorruption());
+    }
+
+    std::cout << "  PASS: short input rejected (0..19 bytes)" << std::endl;
+}
+
 int main() {
     std::cout << "WriteBatch Tests Starting..." << std::endl;
     
@@ -149,6 +166,7 @@ int main() {
     TestCorruption();
     TestEmptyBatch();
     TestLargeBatch();
+    TestShortInput();
     
     std::cout << "\nAll tests passed!" << std::endl;
     return 0;

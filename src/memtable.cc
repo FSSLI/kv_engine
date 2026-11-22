@@ -151,6 +151,10 @@ size_t SkipList::ApproximateMemoryUsage() const {
     return memory_usage_.load(std::memory_order_relaxed);
 }
 
+bool SkipList::Empty() const {
+    return head_->next_[0].load(std::memory_order_acquire) == nullptr;
+}
+
 bool SkipList::KeyIsLess(const Slice& a, const Slice& b) {
     return a.compare(b) < 0;
 }

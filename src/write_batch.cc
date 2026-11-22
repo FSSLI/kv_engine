@@ -116,7 +116,10 @@ Status WriteBatch::Serialize(std::string* dst, uint64_t sequence_number) const {
 Status WriteBatch::Deserialize(const std::string& src, 
                                 uint64_t* sequence_number,
                                 WriteBatch* batch) {
-    if (src.size() < 12) {  // 至少要有 batch_length(4) + seq(8)
+    // 最小合法长度 = batch_length(4) + seq(8) + count(4) + checksum(4) = 20。
+    // 修复前只查 12:src.size() 为 12~19 时 body_size < 12,
+    // 下面 DecodeFixed32(body + 8) 会越过 string 末尾读 4 字节。
+    if (src.size() < 20) {
         return Status::Corruption("batch too short");
     }
 

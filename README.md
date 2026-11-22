@@ -54,19 +54,25 @@
 ## 构建与测试
 
 ```bash
-# 依赖:C++14、CMake ≥ 3.10、pthread,无第三方库
-mkdir build && cd build
+# 依赖:C++14、CMake ≥ 3.16、pthread,无第三方库
+# 引擎编成 kv_engine 静态库,11 个测试与 bench 都链接它
+# 编译选项:-Wall -Wextra(零告警)
 
 # 跑功能测试必须用 Debug 构建:
 # Release 下 -DNDEBUG 会禁掉 assert,测试会"假绿"
-cmake .. -DCMAKE_BUILD_TYPE=Debug
-make -j$(nproc)
-ctest --output-on-failure      # 11 个测试全部通过
+cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-debug -j$(nproc)
+ctest --test-dir build-debug --output-on-failure      # 11 个测试全部通过
+
+# 并发/内存问题用消毒器跑(-DKV_SANITIZE=address|thread|undefined)
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DKV_SANITIZE=thread
+cmake --build build-tsan -j$(nproc)
+ctest --test-dir build-tsan --output-on-failure
 
 # 跑 benchmark 必须用 Release 构建(-O2),Debug 数字无意义:
-cmake .. -DCMAKE_BUILD_TYPE=Release
-make -j$(nproc)
-./bench_kv --num=200000
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release -j$(nproc)
+./build-release/bench_kv --num=200000
 ```
 
 测试清单(11 个):`skiplist` `write_batch` `wal` `sstable` `version_set` `kv_db` `lru_cache` `merging_iterator` `async_flush`(双 MemTable 异步落盘) `auto_compact`(自动 Compaction) `bloom_filter`。

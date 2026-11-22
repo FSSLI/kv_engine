@@ -280,6 +280,7 @@ void TestLargeData() {
         int key = dist(rng);
         assert(list.Contains(std::to_string(key), &value));
         assert(value == std::to_string(key));
+        (void)key;  // Release 下 assert 被编译掉,显式标记一次使用
     }
 
     end = std::chrono::high_resolution_clock::now();

@@ -97,6 +97,9 @@ Status KVDB::Delete(const std::string& key) {
 Status KVDB::Write(WriteBatch* batch) {
     std::unique_lock<std::mutex> lock(mutex_);  // cv.wait 需要 unique_lock
 
+    // WAL 轮换失败后 DB 进入错误态:旧 WAL 已关闭,再写就是 fwrite(nullptr)
+    if (!bg_error_.ok()) return bg_error_;
+
     if (!batch || batch->Count() == 0) {
         return Status::InvalidArgument("empty batch");
     }
@@ -141,14 +144,15 @@ Status KVDB::Write(WriteBatch* batch) {
 // ============================================================
 Status KVDB::MakeRoomForWrite(std::unique_lock<std::mutex>* lock) {
     while (true) {
+        if (!bg_error_.ok()) return bg_error_;
         if (memtable_->ApproximateMemoryUsage() <= options_.write_buffer_size) {
             return Status::OK();  // 有空间:即使 imm_ 在刷也不等
         }
         if (imm_ != nullptr) {
             imm_done_cv_.wait(*lock);  // mem 满 + 后台在刷:节流
         } else {
-            SwitchToImmutableLocked();
-            return Status::OK();
+            // 切换失败(WAL 打不开)必须把错误传出去,不能假装成功继续写
+            return SwitchToImmutableLocked();
         }
     }
 }
@@ -173,7 +177,7 @@ Status KVDB::MakeRoomForWrite(std::unique_lock<std::mutex>* lock) {
 //   崩溃窗口:若新 log 已生效而 prev_log 没记住,崩溃后旧 log 无人重放,
 //   imm_ 里的数据直接丢失。Recover() 已实现按 prev_log → log 顺序重放。
 // ============================================================
-void KVDB::SwitchToImmutableLocked() {
+Status KVDB::SwitchToImmutableLocked() {
     wal_->Close();
     uint64_t old_log = version_set_->LogNumber();
     version_set_->SetPrevLogNumber(old_log);
@@ -183,8 +187,17 @@ void KVDB::SwitchToImmutableLocked() {
     memtable_.reset(new SkipList());
 
     Status s = OpenNewWAL();
-    if (!s.ok()) DEBUG_LOG("SwitchToImmutable: open WAL failed");
+    if (!s.ok()) {
+        // 旧 WAL 上一步已经 Close()(file_ = nullptr),此时再 Append 就是
+        // fwrite(..., nullptr)。记下错误让后续写快速失败,但仍然唤醒后台
+        // 把 imm_ 落盘 —— 数据已经在这里,丢了比返回错误严重。
+        bg_error_ = s;
+        DEBUG_LOG("SwitchToImmutable: open WAL failed: %s", s.ToString().c_str());
+        bg_cv_.notify_one();
+        return s;
+    }
     bg_cv_.notify_one();
+    return Status::OK();
 }
 
 Status KVDB::Get(const std::string& key, std::string* value) {
@@ -319,11 +332,11 @@ void KVDB::BackgroundWork() {
             SkipList* imm       = imm_.get();
 
             lock.unlock();
-            FileMetaData meta;
+            FileMetaData meta{};   // 保证 file_number 等字段有确定初值
             Status s = WriteLevel0Table(imm, file_number, &meta);
             lock.lock();
 
-            if (s.ok()) {
+            if (s.ok() && meta.file_number != 0) {
                 version_set_->AddFile(0, meta);
                 version_set_->SetPrevLogNumber(0);
                 s = version_set_->WriteSnapshot();
@@ -335,6 +348,11 @@ void KVDB::BackgroundWork() {
                 }
                 DEBUG_LOG("AsyncFlush done: file=%lu L0=%d",
                           file_number, version_set_->NumLevelFiles(0));
+            } else if (s.ok()) {
+                // 空 imm:没有产出文件。这里既不写 snapshot 也不删旧 WAL ——
+                // imm 为空说明那个 WAL 自切换后没收到任何记录,留一个空文件
+                // 比冒"万一非空就删了活数据"的风险更划算。
+                DEBUG_LOG("AsyncFlush: empty memtable, skip version update");
             } else {
                 DEBUG_LOG("AsyncFlush FAILED: file=%lu", file_number);
             }
@@ -375,6 +393,17 @@ Status KVDB::WriteLevel0Table(SkipList* imm, uint64_t file_number, FileMetaData*
         iter.Next();
     }
 
+    if (first) {
+        // 空 memtable 不产出 SSTable:builder 没有 Finish,析构时会把半成品删掉,
+        // 用 file_number = 0 通知调用方"没有输出文件"。
+        // 修复前这里会写出 smallest/largest 均为空串的文件,落进 L0 后
+        // 范围计算得到 ["",""],与所有 L1 文件"重叠",导致每次 compaction
+        // 都全量重写 L1。
+        meta->file_number = 0;
+        DEBUG_LOG("WriteLevel0Table: empty memtable, no output file");
+        return Status::OK();
+    }
+
     uint64_t file_size = 0;
     Status s = builder.Finish(&file_size);
     if (!s.ok()) return s;
@@ -394,7 +423,7 @@ Status KVDB::TEST_FlushMemTable() {
     while (imm_ != nullptr) {
         imm_done_cv_.wait(lock);
     }
-    if (memtable_->ApproximateMemoryUsage() > 0) {
+    if (!memtable_->Empty()) {
         SwitchToImmutableLocked();
         while (imm_ != nullptr) {
             imm_done_cv_.wait(lock);

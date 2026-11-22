@@ -383,6 +383,38 @@ void TestCompactionAllTombstones() {
     std::cout << "  PASS: compaction with all tombstones" << std::endl;
 }
 
+// 回归测试:空 memtable 调 flush 不应产出 SSTable
+// 修复前 TEST_FlushMemTable 用 ApproximateMemoryUsage() > 0 判空,而该值含
+// head 节点开销、恒 > 0,于是空表也会落出一个 smallest/largest 为空串的文件;
+// 之后 compaction 求 L0 范围得到 ["",""],与所有 L1 文件"重叠" -> 每次全量重写 L1。
+void TestEmptyFlushProducesNoFile() {
+    std::cout << "=== TestEmptyFlushProducesNoFile ===" << std::endl;
+    CleanUp();
+
+    KVDB::Options options;
+    options.dbname = kTestDir;
+
+    std::unique_ptr<KVDB> db;
+    Status s = KVDB::Open(options, &db);
+    assert(s.ok());
+
+    s = db->Put("k", "v");
+    assert(s.ok());
+    s = db->TEST_FlushMemTable();
+    assert(s.ok());
+    assert(db->TEST_NumLevelFiles(0) == 1);
+
+    // memtable 已经空了,再 flush 两次都不应产生新文件
+    s = db->TEST_FlushMemTable();
+    assert(s.ok());
+    s = db->TEST_FlushMemTable();
+    assert(s.ok());
+    db->TEST_WaitForBackground();
+    assert(db->TEST_NumLevelFiles(0) == 1);
+
+    std::cout << "  PASS: empty flush writes no SSTable" << std::endl;
+}
+
 int main() {
     std::cout << "KVDB Tests Starting..." << std::endl;
 
@@ -396,6 +428,7 @@ int main() {
     TestCompactionDeduplication();
     TestCompactionCrossFlushOverwrite();
     TestCompactionAllTombstones();
+    TestEmptyFlushProducesNoFile();
 
     CleanUp();
     std::cout << "\nAll tests passed!" << std::endl;

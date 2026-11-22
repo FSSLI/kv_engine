@@ -37,6 +37,9 @@ public:
     void Insert(const std::string& key, const std::string& value);
     bool Contains(const Slice& key, std::string* value) const;
     size_t ApproximateMemoryUsage() const;
+    // 是否一条记录都没有。注意与 ApproximateMemoryUsage() 的区别:
+    // 后者含 head 节点开销,恒 > 0,拿它判空永远为真。
+    bool Empty() const;
 
     // 嵌套类直接在类内声明继承 ::kv::Iterator
     // 注意：::kv::Iterator 明确指定全局命名空间下的 Iterator 基类

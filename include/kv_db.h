@@ -60,7 +60,9 @@ private:
     // imm_ 生命周期(全部在 mutex_ 保护下变更):
     //   nullptr --[MakeRoomForWrite 切换]--> 非空 --[BackgroundWork 落盘完成]--> nullptr
     Status MakeRoomForWrite(std::unique_lock<std::mutex>* lock);
-    void   SwitchToImmutableLocked();   // 前提:调用方已持 mutex_
+    // 前提:调用方已持 mutex_。WAL 轮换失败时返回错误并置 bg_error_,
+    // 之后写路径立即失败(旧 WAL 已关闭,不能继续写)。
+    Status SwitchToImmutableLocked();
     void   BackgroundWork();            // 后台线程主循环
     // imm → SSTable 纯 IO。前提:调用时不持锁;imm 只读。
     // file_number 由调用方(持锁时)提前分配,meta 为出参。
@@ -104,6 +106,7 @@ private:
     bool bg_exit_ = false;                  // 置位后后台干完手头的活就退出
     uint64_t imm_log_number_ = 0;           // imm_ 对应的旧 WAL 文件号(落盘后凭它删文件)
     bool bg_compacting_ = false;            // 任务③:后台 compaction 进行中(前台手动 compact 要等它)
+    Status bg_error_;                       // WAL 轮换失败等致命错误:非 ok 时写路径立即失败
 
     std::unique_ptr<VersionSet> version_set_;
     // 注意声明顺序:block_cache_ 必须在 table_cache_ 之前。

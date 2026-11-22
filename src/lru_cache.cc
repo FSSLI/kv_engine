@@ -44,6 +44,9 @@ void LRUCache::Put(uint64_t key, const std::string& value) {
 }
 
 void LRUCache::EvictFile(uint64_t file_number) {
+    // 与 Get/Put 走同一把锁:EvictFile 会改 lru_/index_/usage_,
+    // 不加锁在并发读路径下就是数据竞争(修复前漏了这一行)
+    std::lock_guard<std::mutex> lock(mutex_);
     for(auto it = index_.begin(); it != index_.end();){
         if((it->first >> 32) == file_number){
             usage_ -= it->second->charge;

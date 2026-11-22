@@ -394,11 +394,12 @@ Status SSTable::Open(const std::string& filename,
                               file_number, block_cache));
     (*table)->filter_data_ = std::move(filter_data);
                               
-    size_t loaded_blocks = entries.size();
     (*table)->index_entries_ = std::move(entries);
 
+    // 直接读成员,不先存局部变量:该值只在 DEBUG_LOG 里用,而 Release
+    // (-DNDEBUG)下 DEBUG_LOG 展开为空,局部变量会触发 -Wunused-variable。
     DEBUG_LOG("SSTable::Open: %s, size=%lu, blocks=%zu, entries=%lu, smallest=%s, largest=%s",
-            filename.c_str(), file_size, loaded_blocks, num_entries,
+            filename.c_str(), file_size, (*table)->index_entries_.size(), num_entries,
             smallest_key.c_str(), largest_key.c_str());
 
         return Status::OK();

@@ -42,7 +42,7 @@ bool MergingIterator::Valid() const {
 
 Slice MergingIterator::key() const {
     assert(valid_);
-    return Slice(heap_.top().key);
+    return iterators_[heap_.top().index]->key();
 }
 
 Slice MergingIterator::value() const {
@@ -50,11 +50,26 @@ Slice MergingIterator::value() const {
     return iterators_[heap_.top().index]->value();
 }
 
+Slice MergingIterator::internal_key() const {
+    assert(valid_);
+    return Slice(heap_.top().internal_key);
+}
+
+uint64_t MergingIterator::seq() const {
+    assert(valid_);
+    return iterators_[heap_.top().index]->seq();
+}
+
+int MergingIterator::value_type() const {
+    assert(valid_);
+    return iterators_[heap_.top().index]->value_type();
+}
+
 void MergingIterator::PushIfValid(int index) {
     if (iterators_[index]->Valid()) {
         HeapItem item;
         item.index = index;
-        item.key = iterators_[index]->key().ToString();  // 拷贝，避免跨 Block 悬空
+        item.internal_key = iterators_[index]->internal_key().ToString();  // 拷贝，避免跨 Block 悬空
         heap_.push(std::move(item));
     }
 }

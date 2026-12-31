@@ -58,6 +58,16 @@ public:
     // 遍历并调用 handler 处理每条记录
     Status Iterate(Handler* handler) const;
 
+    // MVCC 版本化重放：batch 内第 i 条记录分配的 seq = first_seq + i
+    // （与 KVDB::Write 分配 seq 的规则一致，WAL 恢复走同一条路径）
+    class SeqHandler {
+    public:
+        virtual void Put(const std::string& key, const std::string& value, uint64_t seq) = 0;
+        virtual void Delete(const std::string& key, uint64_t seq) = 0;
+        virtual ~SeqHandler() {}
+    };
+    Status IterateWithSeq(SeqHandler* handler, uint64_t first_seq) const;
+
 private:
     struct Record {
         RecordType type;

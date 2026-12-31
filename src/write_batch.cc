@@ -196,4 +196,17 @@ Status WriteBatch::Iterate(Handler* handler) const {
     return Status::OK();
 }
 
+Status WriteBatch::IterateWithSeq(SeqHandler* handler, uint64_t first_seq) const {
+    uint64_t seq = first_seq;
+    for (const auto& rec : records_) {
+        if (rec.type == kTypeValue) {
+            handler->Put(rec.key, rec.value, seq);
+        } else {
+            handler->Delete(rec.key, seq);
+        }
+        ++seq;
+    }
+    return Status::OK();
+}
+
 } // namespace kv

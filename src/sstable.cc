@@ -17,12 +17,15 @@
 
 namespace kv {
 
-static const uint64_t kTableMagicNumber = 0x6373646264657665ULL;
+static const uint64_t kTableMagicNumber = 0x6373646264657665ULL;      // 旧格式：user_key
+static const uint64_t kTableMagicNumberMVCC = 0x6373646264657676ULL;  // MVCC 格式：InternalKey
 
 // footer v2(48B):filter_offset(8) filter_size(8) index_offset(8)
 //                 index_size(8) num_entries(8) magic(8)
 // v1 是 32B、无过滤器字段;v2 通过 magic 不变、文件总长校验区分,
 // 本项目内不保证打开 v1 旧文件(测试每次重建,无迁移负担)。
+// MVCC 格式通过 magic 区分：旧 SSTable 文件仍可直接读取（seq 视为 0），
+// 支持在线从旧版本平滑升级，不必删库重建。
 static const size_t kFooterSize = 48;
 
 void EncodeFixed32(std::string* dst, uint32_t value) {
@@ -92,6 +95,26 @@ SSTableBuilder::~SSTableBuilder() {
 }
 
 Status SSTableBuilder::Add(const Slice& key, const Slice& value) {
+    if (versioned_) {
+        return Status::InvalidArgument("cannot mix Add and AddInternal in one SSTable");
+    }
+    return AddEntry(key, key, value);
+}
+
+Status SSTableBuilder::AddInternal(const Slice& internal_key, const Slice& value) {
+    if (internal_key.size() <= kInternalKeySuffixSize) {
+        return Status::InvalidArgument("invalid InternalKey");
+    }
+    if (num_entries_ > 0 && !versioned_) {
+        return Status::InvalidArgument("cannot mix Add and AddInternal in one SSTable");
+    }
+    versioned_ = true;
+    return AddEntry(internal_key, ExtractUserKey(internal_key), value);
+}
+
+Status SSTableBuilder::AddEntry(const Slice& entry_key,
+                                const Slice& user_key,
+                                const Slice& value) {
     if (!file_) {
         return Status::IOError("SSTable file not open");
     }
@@ -99,32 +122,34 @@ Status SSTableBuilder::Add(const Slice& key, const Slice& value) {
         return Status::InvalidArgument("SSTable already finished");
     }
 
-    // 新增：SSTable 要求 key 严格按字典序递增
-    if (num_entries_ > 0 && key.compare(Slice(last_key_)) <= 0) {
+    // 新增：SSTable 要求 entry key 严格按字典序递增
+    // （MVCC 格式下字节序即 (user_key ASC, seq DESC, type DESC)）
+    if (num_entries_ > 0 && entry_key.compare(Slice(last_key_)) <= 0) {
         return Status::InvalidArgument(
             "keys must be added in strict sorted order");
     }
 
     if (num_entries_ == 0) {
-        first_key_ = key.ToString();
+        first_key_ = user_key.ToString();
     }
 
-    if (current_block_entries_ > 0 && 
-        current_block_.size() + key.size() + value.size() + 12 > block_size_) {
+    if (current_block_entries_ > 0 &&
+        current_block_.size() + entry_key.size() + value.size() + 12 > block_size_) {
         Status s = FlushBlock();
         if (!s.ok()) return s;
     }
 
-    EncodeFixed32(&current_block_, static_cast<uint32_t>(key.size()));
-    current_block_.append(key.data(), key.size());
+    EncodeFixed32(&current_block_, static_cast<uint32_t>(entry_key.size()));
+    current_block_.append(entry_key.data(), entry_key.size());
     EncodeFixed32(&current_block_, static_cast<uint32_t>(value.size()));
     current_block_.append(value.data(), value.size());
 
     current_block_entries_++;
     num_entries_++;
-    last_key_ = key.ToString();
+    last_key_ = entry_key.ToString();
     if (bloom_bits_per_key_ > 0) {
-        pending_keys_.push_back(key.ToString());  // Finish 时一次性编码过滤器
+        // Bloom filter / Index 仍以 user_key 语义服务查询，MVCC 多版本共享同一 user_key
+        pending_keys_.push_back(user_key.ToString());
     }
 
     return Status::OK();
@@ -209,7 +234,7 @@ Status SSTableBuilder::Finish(uint64_t* file_size) {
     EncodeFixed64(&footer, index_offset);
     EncodeFixed64(&footer, index_size);
     EncodeFixed64(&footer, num_entries_);
-    EncodeFixed64(&footer, kTableMagicNumber);
+    EncodeFixed64(&footer, versioned_ ? kTableMagicNumberMVCC : kTableMagicNumber);
 
     s = WriteRaw(footer);
     if (!s.ok()) return s;
@@ -234,13 +259,15 @@ SSTable::SSTable(FILE* file, const std::string& filename,
                  uint64_t file_size, uint64_t num_entries,
                  const std::string& smallest, const std::string& largest,
                  uint64_t index_offset, uint64_t index_size,
-                 uint64_t file_number, LRUCache* block_cache)
+                 uint64_t file_number, LRUCache* block_cache,
+                 bool versioned)
     : file_(file)
     , filename_(filename)
     , file_size_(file_size)
     , num_entries_(num_entries)
     , smallest_key_(smallest)
     , largest_key_(largest)
+    , versioned_(versioned)
     , index_offset_(index_offset)
     , index_size_(index_size)
     , file_number_(file_number)
@@ -293,7 +320,10 @@ Status SSTable::Open(const std::string& filename,
     uint64_t num_entries = DecodeFixed64(footer_buf + 32);
     uint64_t magic = DecodeFixed64(footer_buf + 40);
 
-    if (magic != kTableMagicNumber) {
+    bool versioned = false;
+    if (magic == kTableMagicNumberMVCC) {
+        versioned = true;
+    } else if (magic != kTableMagicNumber) {
         fclose(file);
         return Status::Corruption("SSTable magic number mismatch");
     }
@@ -359,8 +389,13 @@ Status SSTable::Open(const std::string& filename,
         ptr += 16;
         entries.push_back(std::move(entry));
 
-        // 用 entries.back() 获取已存入的 last_key，避免访问被 move 的 entry
-        largest_key = entries.back().last_key;
+        // 用 entries.back() 获取已存入的 last_key，避免访问被 move 的 entry。
+        // MVCC 文件里 index 存的是 InternalKey，范围元信息统一用 user_key。
+        if (versioned) {
+            largest_key = ExtractUserKey(Slice(entries.back().last_key)).ToString();
+        } else {
+            largest_key = entries.back().last_key;
+        }
     }
 
     // 修正 smallest_key：读取第一个 DataBlock 的第一个 key
@@ -373,7 +408,7 @@ Status SSTable::Open(const std::string& filename,
             fclose(file);
             return Status::IOError("cannot seek to first data block");
         }
-        if (fread(&first_block_data[0], 1, static_cast<size_t>(first_entry.size), file) 
+        if (fread(&first_block_data[0], 1, static_cast<size_t>(first_entry.size), file)
             != first_entry.size) {
             fclose(file);
             return Status::IOError("cannot read first data block");
@@ -384,14 +419,18 @@ Status SSTable::Open(const std::string& filename,
             const char* kp = first_block_data.data() + 4;
             uint32_t first_key_len = DecodeFixed32(kp);
             kp += 4;
-            smallest_key.assign(kp, first_key_len);
+            if (versioned) {
+                smallest_key = ExtractUserKey(Slice(kp, first_key_len)).ToString();
+            } else {
+                smallest_key.assign(kp, first_key_len);
+            }
         }
     }
 
     table->reset(new SSTable(file, filename, file_size, num_entries,
                               smallest_key, largest_key,
                               index_offset, index_size,
-                              file_number, block_cache));
+                              file_number, block_cache, versioned));
     (*table)->filter_data_ = std::move(filter_data);
                               
     (*table)->index_entries_ = std::move(entries);
@@ -454,7 +493,8 @@ Status SSTable::FindBlock(const Slice& key, uint64_t* offset, uint64_t* size) co
     return Status::OK();
 }
 
-Status SSTable::Get(const Slice& key, std::string* value) const {
+Status SSTable::Get(const Slice& key, std::string* value,
+                    uint64_t snapshot, uint64_t* found_seq) const {
     if (key.compare(Slice(smallest_key_)) < 0 ||
         key.compare(Slice(largest_key_)) > 0) {
         return Status::NotFound("key out of range");
@@ -513,8 +553,25 @@ Status SSTable::Get(const Slice& key, std::string* value) const {
         Slice entry_value(ptr, value_len);
         ptr += value_len;
 
+        if (versioned_) {
+            Slice user_key = ExtractUserKey(entry_key);
+            if (user_key == key) {
+                // 同 user_key 的版本按 seq 降序排列：首个 seq <= snapshot 即最大可见版本
+                uint64_t eseq = ExtractSequence(entry_key);
+                if (eseq <= snapshot) {
+                    value->assign(entry_value.data(), entry_value.size());
+                    if (found_seq) *found_seq = eseq;
+                    return Status::OK();
+                }
+            } else if (user_key.compare(key) > 0) {
+                break;
+            }
+            continue;
+        }
+
         if (entry_key == key) {
             value->assign(entry_value.data(), entry_value.size());
+            if (found_seq) *found_seq = 0;  // 旧格式无 seq，视为 0
             return Status::OK();
         }
 
@@ -647,12 +704,30 @@ bool SSTable::Iterator::Valid() const {
 
 Slice SSTable::Iterator::key() const {
     assert(Valid());
+    if (table_->versioned_) {
+        return ExtractUserKey(entries_[current_index_].key);
+    }
     return entries_[current_index_].key;
 }
 
 Slice SSTable::Iterator::value() const {
     assert(Valid());
     return entries_[current_index_].value;
+}
+
+Slice SSTable::Iterator::internal_key() const {
+    assert(Valid());
+    return entries_[current_index_].key;
+}
+
+uint64_t SSTable::Iterator::seq() const {
+    assert(Valid());
+    return entries_[current_index_].seq;
+}
+
+int SSTable::Iterator::value_type() const {
+    assert(Valid());
+    return entries_[current_index_].type;
 }
 
 Status SSTable::Iterator::LoadBlock(uint64_t offset, uint64_t size) {
@@ -696,7 +771,14 @@ Status SSTable::Iterator::LoadBlock(uint64_t offset, uint64_t size) {
         Slice value(ptr, value_len);
         ptr += value_len;
 
-        entries_.push_back({key, value});
+        Entry e;
+        e.key = key;
+        e.value = value;
+        if (table_->versioned_) {
+            e.seq = ExtractSequence(key);
+            e.type = static_cast<int>(ExtractValueType(key));
+        }
+        entries_.push_back(e);
     }
 
     return Status::OK();

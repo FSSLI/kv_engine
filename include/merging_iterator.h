@@ -20,23 +20,27 @@ public:
     bool Valid() const override;
     Slice key() const override;
     Slice value() const override;
+    Slice internal_key() const override;
+    uint64_t seq() const override;
+    int value_type() const override;
 
 private:
     struct HeapItem {
-        int index;          // 对应 iterators_ 的索引
-        std::string key;    // 拷贝 key，避免 Slice 悬空（SSTable 跨 Block 时）
+        int index;                  // 对应 iterators_ 的索引
+        std::string internal_key;   // 拷贝原始 key，避免 Slice 悬空（SSTable 跨 Block 时）
     };
 
     struct Compare {
         bool operator()(const HeapItem& a, const HeapItem& b) const {
-            int cmp = Slice(a.key).compare(Slice(b.key));
+            // 版本化数据下 InternalKey 字节序即 (user_key ASC, seq DESC)，
+            // 同一 user_key 的最新版本自然先出堆，不再依赖文件传入顺序
+            int cmp = Slice(a.internal_key).compare(Slice(b.internal_key));
             if (cmp != 0) {
                 // 最小堆：key 字典序大的优先级低（沉底）
                 return cmp > 0;
             }
-            // key 相同时，index 小的优先级更高(先出堆)。
-            // 调用方契约:必须按"数据新→旧"的顺序传入迭代器,
-            // 这样同 key 多版本去重时保留的就是先出堆的最新版本。
+            // 非版本化数据 key 相同时，index 小的优先级更高(先出堆)。
+            // 调用方契约:按"数据新→旧"顺序传入迭代器。
             return a.index > b.index;
         }
     };

@@ -20,9 +20,11 @@ size_t SkipList::NodeSize(int height) {
     return base + extra;
 }
 
-SkipListNode* SkipList::NewNode(const std::string& key, 
-                                  const std::string& value, 
-                                  int height) 
+SkipListNode* SkipList::NewNode(const std::string& key,
+                                  const std::string& value,
+                                  int height,
+                                  uint64_t seq,
+                                  ValueType type)
 {
     size_t size = NodeSize(height);
     // 使用 ::operator new 保证 max_align_t 对齐，适用于含 atomic/string 的节点
@@ -33,6 +35,8 @@ SkipListNode* SkipList::NewNode(const std::string& key,
     // key/value 非 const，直接赋值即可
     node->key = key;
     node->value = value;
+    node->seq = seq;
+    node->type = type;
 
     node->height = height;
 
@@ -125,6 +129,63 @@ void SkipList::Insert(const std::string& key, const std::string& value) {
     DEBUG_LOG("SkipList::Insert: key=%s, height=%d", key.c_str(), height);
 }
 
+void SkipList::InsertVersion(const std::string& user_key,
+                             const std::string& value,
+                             uint64_t seq,
+                             ValueType type) {
+    // InternalKey 字节序 = (user_key ASC, seq DESC, type DESC)：
+    // 同一 user_key 的新版本天然排在最前，不覆盖旧节点。
+    std::string ikey = EncodeInternalKey(Slice(user_key), seq, type);
+    Slice key_slice(ikey);
+
+    SkipListNode* prev[kMaxHeight];
+    FindPrevNodes(key_slice, prev);
+
+    int height = RandomHeight();
+    int cur_max = max_height_.load(std::memory_order_relaxed);
+    if (height > cur_max) {
+        for (int i = cur_max; i < height; ++i) {
+            prev[i] = head_;
+        }
+        max_height_.store(height, std::memory_order_release);
+    }
+
+    auto* new_node = NewNode(ikey, value, height, seq, type);
+    memory_usage_.fetch_add(NodeSize(height) + ikey.size() + value.size(),
+                            std::memory_order_relaxed);
+
+    for (int i = 0; i < height; ++i) {
+        new_node->next_[i].store(prev[i]->next_[i].load(std::memory_order_relaxed),
+                                  std::memory_order_release);
+        prev[i]->next_[i].store(new_node, std::memory_order_release);
+    }
+
+    versioned_.store(true, std::memory_order_release);
+}
+
+bool SkipList::GetVersion(const Slice& user_key,
+                          uint64_t snapshot,
+                          std::string* value,
+                          uint64_t* found_seq,
+                          ValueType* found_type) const {
+    Iterator it(this);
+    // 以 user_key 为下界：第一个 InternalKey >= user_key 即该 key 的最大 seq 版本
+    it.Seek(user_key);
+    while (it.Valid()) {
+        Slice ik = it.internal_key();
+        if (ExtractUserKey(ik) != user_key) break;
+        uint64_t s = it.seq();
+        if (s <= snapshot) {
+            if (value) *value = it.value().ToString();
+            if (found_seq) *found_seq = s;
+            if (found_type) *found_type = static_cast<ValueType>(it.value_type());
+            return true;
+        }
+        it.Next();
+    }
+    return false;
+}
+
 bool SkipList::Contains(const Slice& key, std::string* value) const {
     auto* node = head_;
 
@@ -195,12 +256,30 @@ bool SkipList::Iterator::Valid() const {
 
 Slice SkipList::Iterator::key() const {
     assert(Valid());
+    if (list_->versioned()) {
+        return ExtractUserKey(Slice(node_->key));
+    }
     return Slice(node_->key);
 }
 
 Slice SkipList::Iterator::value() const {
     assert(Valid());
     return Slice(node_->value);
+}
+
+Slice SkipList::Iterator::internal_key() const {
+    assert(Valid());
+    return Slice(node_->key);
+}
+
+uint64_t SkipList::Iterator::seq() const {
+    assert(Valid());
+    return node_->seq;
+}
+
+int SkipList::Iterator::value_type() const {
+    assert(Valid());
+    return static_cast<int>(node_->type);
 }
 
 } // namespace kv

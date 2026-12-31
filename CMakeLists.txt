@@ -71,6 +71,7 @@ kv_add_test(test_merging_iterator)
 kv_add_test(test_async_flush)
 kv_add_test(test_auto_compact)
 kv_add_test(test_bloom_filter)
+kv_add_test(test_snapshot)
 
 # Week 4 任务②:基准测试(必须用 Release 构建跑,数字才有意义)
 add_executable(bench_kv bench/bench_kv.cc)

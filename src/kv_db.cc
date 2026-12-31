@@ -13,14 +13,14 @@
 
 namespace kv {
 
-class MemTableInserter : public WriteBatch::Handler {
+class MemTableInserter : public WriteBatch::SeqHandler {
 public:
     explicit MemTableInserter(SkipList* memtable) : memtable_(memtable) {}
-    void Put(const std::string& key, const std::string& value) override {
-        memtable_->Insert(key, value);
+    void Put(const std::string& key, const std::string& value, uint64_t seq) override {
+        memtable_->InsertVersion(key, value, seq, kTypeValue);
     }
-    void Delete(const std::string& key) override {
-        memtable_->Insert(key, "");
+    void Delete(const std::string& key, uint64_t seq) override {
+        memtable_->InsertVersion(key, "", seq, kTypeDeletion);
     }
 private:
     SkipList* memtable_;
@@ -108,13 +108,15 @@ Status KVDB::Write(WriteBatch* batch) {
     Status s = MakeRoomForWrite(&lock);
     if (!s.ok()) return s;
 
-    uint64_t seq = last_sequence_.fetch_add(1);
+    // batch 内每条记录分配独立递增 seq（与 LevelDB 一致）：
+    // 同 batch 内对同一个 key 先 Put 后 Delete 也能按 seq 区分先后顺序。
+    uint64_t start_seq = last_sequence_.fetch_add(static_cast<uint64_t>(batch->Count()));
 
-    s = wal_->Append(*batch, seq);
+    s = wal_->Append(*batch, start_seq);
     if (!s.ok()) return s;
 
     MemTableInserter inserter(memtable_.get());
-    s = batch->Iterate(&inserter);
+    s = batch->IterateWithSeq(&inserter, start_seq);
     if (!s.ok()) return s;
 
     return Status::OK();
@@ -200,18 +202,87 @@ Status KVDB::SwitchToImmutableLocked() {
     return Status::OK();
 }
 
-Status KVDB::Get(const std::string& key, std::string* value) {
+uint64_t KVDB::GetSnapshot() {
     std::lock_guard<std::mutex> lock(mutex_);
+    // last_sequence_ 是下一个待分配序号，已写入的最大序号 = last_sequence_ - 1
+    uint64_t snap = last_sequence_.load(std::memory_order_relaxed) - 1;
+    active_snapshots_.insert(snap);
+    return snap;
+}
 
-    if (memtable_->Contains(key, value)) {
-        if (value->empty()) return Status::NotFound("key deleted");
+void KVDB::ReleaseSnapshot(uint64_t snapshot) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    active_snapshots_.erase(snapshot);
+}
+
+uint64_t KVDB::MinActiveSnapshotLocked() const {
+    if (active_snapshots_.empty()) return kMaxSequenceNumber;
+    return *active_snapshots_.begin();
+}
+
+Status KVDB::Get(const std::string& key, std::string* value) {
+    return Get(key, value, ReadOptions());
+}
+
+Status KVDB::Get(const std::string& key, std::string* value,
+                 const ReadOptions& options) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t snap = options.snapshot;
+
+    // 跨 memtable / imm / 多层 SSTable 收集所有可见版本，取 seq 最大的那个。
+    // 不能在第一个命中的层直接返回：层间 seq 区间未必严格有序（尤其 L0 重叠文件）。
+    bool found = false;
+    uint64_t best_seq = 0;
+    std::string best_val;
+    bool best_deleted = false;
+
+    auto consider = [&](uint64_t seq, const std::string& val, bool deleted) {
+        if (!found || seq > best_seq) {
+            found = true;
+            best_seq = seq;
+            best_val = val;
+            best_deleted = deleted;
+        }
+    };
+    // 若已命中 seq == snap（快照水位本身），或命中全局最新已分配 seq，
+    // 后续更老的数据源不可能有更大可见版本，可立即终止跨层扫描。
+    auto reached_best = [&]() {
+        return found && (best_seq == snap ||
+                         best_seq == last_sequence_.load(std::memory_order_relaxed) - 1);
+    };
+    auto finish = [&]() -> Status {
+        if (!found || best_deleted || best_val.empty()) {
+            return Status::NotFound(best_deleted ? "key deleted" : "key not found");
+        }
+        if (value) *value = best_val;
         return Status::OK();
+    };
+
+    std::string tmp;
+    uint64_t seq = 0;
+    ValueType type = kTypeValue;
+
+    if (memtable_->versioned()) {
+        if (memtable_->GetVersion(key, snap, &tmp, &seq, &type)) {
+            consider(seq, tmp, type == kTypeDeletion);
+            if (reached_best()) return finish();
+        }
+    } else if (memtable_->Contains(key, &tmp)) {
+        consider(0, tmp, tmp.empty());
+        if (reached_best()) return finish();
     }
 
-    // 任务②:mem → imm → 磁盘。imm_ 比所有 SSTable 都新
-    if (imm_ != nullptr && imm_->Contains(key, value)) {
-        if (value->empty()) return Status::NotFound("key deleted");
-        return Status::OK();
+    if (imm_ != nullptr) {
+        tmp.clear();
+        if (imm_->versioned()) {
+            if (imm_->GetVersion(key, snap, &tmp, &seq, &type)) {
+                consider(seq, tmp, type == kTypeDeletion);
+                if (reached_best()) return finish();
+            }
+        } else if (imm_->Contains(key, &tmp)) {
+            consider(0, tmp, tmp.empty());
+            if (reached_best()) return finish();
+        }
     }
 
     // 查 SSTable：L0 从新到旧逐个查，L1+ 二分查找
@@ -225,13 +296,15 @@ Status KVDB::Get(const std::string& key, std::string* value) {
                 Status s = table_cache_.FindTable(it->file_number, options_.dbname, &table);
                 // 修复:文件损坏要上报,不能静默跳过当成 NotFound
                 if (!s.ok()) return s;
-                s = table->Get(key, value);
+                tmp.clear();
+                seq = 0;
+                s = table->Get(key, &tmp, snap, &seq);
                 if (s.ok()) {
-                    // 修复：空 value 表示 Delete 标记
-                    if (value->empty()) return Status::NotFound("key deleted");
-                    return Status::OK();
+                    consider(seq, tmp, tmp.empty());
+                    if (reached_best()) return finish();
+                } else if (!s.IsNotFound()) {
+                    return s;
                 }
-                if (!s.IsNotFound()) return s;
             }
         } else {
             int left = 0, right = static_cast<int>(files.size()) - 1;
@@ -246,20 +319,22 @@ Status KVDB::Get(const std::string& key, std::string* value) {
                     std::shared_ptr<SSTable> table;
                     Status s = table_cache_.FindTable(meta.file_number, options_.dbname, &table);
                     if (!s.ok()) return s;
-                    s = table->Get(key, value);
+                    tmp.clear();
+                    seq = 0;
+                    s = table->Get(key, &tmp, snap, &seq);
                     if (s.ok()) {
-                        // 修复：空 value 表示 Delete 标记
-                        if (value->empty()) return Status::NotFound("key deleted");
-                        return Status::OK();
+                        consider(seq, tmp, tmp.empty());
+                        if (reached_best()) return finish();
+                    } else if (!s.IsNotFound()) {
+                        return s;
                     }
-                    if (!s.IsNotFound()) return s;
                     break;
                 }
             }
         }
     }
 
-    return Status::NotFound("key not found");
+    return finish();
 }
 
 // ============================================================
@@ -383,7 +458,8 @@ Status KVDB::WriteLevel0Table(SkipList* imm, uint64_t file_number, FileMetaData*
     std::string first_key, last_key;
     bool first = true;
     while (iter.Valid()) {
-        Status s = builder.Add(iter.key(), iter.value());
+        // SSTable 写完整 InternalKey；FileMetaData 范围仍用 user_key
+        Status s = builder.AddInternal(iter.internal_key(), iter.value());
         if (!s.ok()) return s;
         if (first) {
             first_key = iter.key().ToString();
@@ -500,8 +576,9 @@ Status KVDB::CompactL0ToL1Locked(std::unique_lock<std::mutex>* lock) {
         }
     }
 
-    // 新文件号也必须在持锁阶段分配(NewFileNumber 动 version_set_)
+    // 新文件号与最老活跃快照水位都必须在持锁阶段取
     uint64_t new_file_number = version_set_->NewFileNumber();
+    uint64_t min_snap = MinActiveSnapshotLocked();
 
     // ===== 放锁做 IO:打开输入表 + 归并 + 写新 SSTable =====
     lock->unlock();
@@ -544,21 +621,39 @@ Status KVDB::CompactL0ToL1Locked(std::unique_lock<std::mutex>* lock) {
             MergingIterator merge(std::move(iters));
             merge.SeekToFirst();
 
-            std::string last_output_key;
+            // 快照感知的多版本裁剪：
+            //   - seq > min_snap 的所有版本全部保留（活跃快照可能看到它们）
+            //   - seq <= min_snap 只保留该 user_key 的最大 seq 版本（最老快照仍能读到）
+            //   - 无活跃快照（min_snap = kMaxSequenceNumber）时只留最新版本，
+            //     且最新为 Deletion 时直接丢弃（L0→L1 输入覆盖同 key 全部旧版本）
+            // MergingIterator 按 InternalKey 排序，同 user_key 的 seq 降序连续出现。
+            std::string last_user_key;
+            bool kept_below_snap = false;
             while (merge.Valid()) {
-                std::string cur_key = merge.key().ToString();
+                std::string cur_user = merge.key().ToString();
+                if (cur_user != last_user_key) {
+                    last_user_key = cur_user;
+                    kept_below_snap = false;
+                }
 
-                if (cur_key != last_output_key) {
-                    if (merge.value().size() > 0) {
-                        s = builder.Add(merge.key(), merge.value());
-                        if (!s.ok()) break;
-                        if (first) {
-                            first_key = cur_key;
-                            first = false;
-                        }
-                        last_key = cur_key;
+                uint64_t vs = merge.seq();
+                bool is_deletion = merge.value().empty();
+                bool keep = false;
+                if (vs > min_snap) {
+                    keep = true;
+                } else if (!kept_below_snap) {
+                    kept_below_snap = true;
+                    keep = !(min_snap == kMaxSequenceNumber && is_deletion);
+                }
+
+                if (keep) {
+                    s = builder.AddInternal(merge.internal_key(), merge.value());
+                    if (!s.ok()) break;
+                    if (first) {
+                        first_key = cur_user;
+                        first = false;
                     }
-                    last_output_key = cur_key;
+                    last_key = cur_user;
                 }
                 merge.Next();
             }
@@ -668,9 +763,10 @@ Status KVDB::RecoverLogFile(const std::string& filename) {
 
     while (wal->ReadNext(&seq, &batch)) {
         MemTableInserter inserter(memtable_.get());
-        s = batch.Iterate(&inserter);
+        s = batch.IterateWithSeq(&inserter, seq);
         if (!s.ok()) return s;
-        if (seq > max_seq) max_seq = seq;
+        uint64_t batch_last_seq = seq + static_cast<uint64_t>(batch.Count()) - 1;
+        if (batch_last_seq > max_seq) max_seq = batch_last_seq;
     }
 
     // 恢复序列号：下一条写入用 max_seq + 1

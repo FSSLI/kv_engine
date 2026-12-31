@@ -10,6 +10,7 @@
 #include "slice.h"
 #include "iterator.h"
 #include "status.h"
+#include "internal_key.h"
 #include <mutex>
 
 namespace kv {
@@ -31,11 +32,17 @@ public:
                             int bloom_bits_per_key = 0);
     ~SSTableBuilder();
 
+    // 兼容旧格式：entry key 即 user_key，无 seq（用于现有单元测试）
     Status Add(const Slice& key, const Slice& value);
+    // MVCC 格式：entry key 为 InternalKey(user_key + ~seq + ~type)
+    Status AddInternal(const Slice& internal_key, const Slice& value);
     Status Finish(uint64_t* file_size);
     uint64_t NumEntries() const { return num_entries_; }
 
 private:
+    Status AddEntry(const Slice& entry_key,
+                    const Slice& user_key,
+                    const Slice& value);
     Status FlushBlock();
     Status WriteRaw(const std::string& data);
 
@@ -54,6 +61,7 @@ private:
     uint64_t data_size_;
     uint64_t current_offset_;
     bool finished_;
+    bool versioned_ = false;
 
     SSTableBuilder(const SSTableBuilder&) = delete;
     SSTableBuilder& operator=(const SSTableBuilder&) = delete;
@@ -70,7 +78,12 @@ public:
 
     ~SSTable();
 
-    Status Get(const Slice& key, std::string* value) const;
+    // snapshot = kMaxSequenceNumber 表示读最新可见版本；
+    // 版本化文件只接受 seq <= snapshot 的最大 seq 版本（空 value = Deletion）
+    // found_seq 可选出参：命中版本的 seq（旧格式为 0），供跨层取最大可见 seq
+    Status Get(const Slice& key, std::string* value,
+               uint64_t snapshot = kMaxSequenceNumber,
+               uint64_t* found_seq = nullptr) const;
 
     // 嵌套类直接在类内声明继承 ::kv::Iterator
     class Iterator : public ::kv::Iterator {
@@ -82,6 +95,9 @@ public:
         bool Valid() const override;
         Slice key() const override;
         Slice value() const override;
+        Slice internal_key() const override;
+        uint64_t seq() const override;
+        int value_type() const override;
     private:
         Status LoadBlock(uint64_t offset, uint64_t size);
         void SeekInBlock(const Slice& target);
@@ -91,8 +107,10 @@ public:
         // entries_ 里的 Slice 指向 *block_data_,所以这块必须由迭代器保活。
         std::shared_ptr<const std::string> block_data_;
         struct Entry {
-            Slice key;
+            Slice key;       // 原始 entry key（版本化文件下为 InternalKey）
             Slice value;
+            uint64_t seq = 0;
+            int type = 1;
         };
         std::vector<Entry> entries_;
         size_t current_index_;
@@ -124,7 +142,8 @@ private:
             uint64_t file_size, uint64_t num_entries,
             const std::string& smallest, const std::string& largest,
             uint64_t index_offset, uint64_t index_size,
-            uint64_t file_number, LRUCache* block_cache);
+            uint64_t file_number, LRUCache* block_cache,
+            bool versioned = false);
 
     Status ReadAt(uint64_t offset, size_t size, std::string* result) const;
     Status FindBlock(const Slice& key, uint64_t* offset, uint64_t* size) const;
@@ -135,6 +154,7 @@ private:
     uint64_t num_entries_;
     std::string smallest_key_;
     std::string largest_key_;
+    bool versioned_ = false;   // true = data block 的 key 是 InternalKey
     uint64_t index_offset_;
     uint64_t index_size_;
     std::vector<IndexEntry> index_entries_;

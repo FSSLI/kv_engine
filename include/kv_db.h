@@ -4,9 +4,11 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
+#include "internal_key.h"
 #include "memtable.h"
 #include "lru_cache.h"
 #include "sstable.h"
@@ -29,10 +31,22 @@ public:
     static Status Open(const Options& options, std::unique_ptr<KVDB>* dbptr);
     ~KVDB();
 
+    // 快照读选项：snapshot = kMaxSequenceNumber 表示读当前最新可见版本
+    struct ReadOptions {
+        uint64_t snapshot = kMaxSequenceNumber;
+    };
+
     Status Put(const std::string& key, const std::string& value);
     Status Get(const std::string& key, std::string* value);
+    Status Get(const std::string& key, std::string* value,
+               const ReadOptions& options);
     Status Delete(const std::string& key);
     Status Write(WriteBatch* batch);
+
+    // 申请/释放快照：快照只保存一个 seq 水位，不复制数据。
+    // 活跃快照决定 Compaction 能回收到多老的旧版本。
+    uint64_t GetSnapshot();
+    void ReleaseSnapshot(uint64_t snapshot);
 
     // 测试辅助:强制把当前 memtable 刷成 L0 SSTable,并等后台落盘完成
     Status TEST_FlushMemTable();
@@ -83,6 +97,9 @@ private:
 
     static constexpr int kL0CompactionTrigger = 4;  // 对照 LevelDB config::kL0_CompactionTrigger
 
+    // 前提:调用方已持 mutex_。无活跃快照时返回 kMaxSequenceNumber。
+    uint64_t MinActiveSnapshotLocked() const;
+
     Status OpenNewWAL();
 
     Status Recover();
@@ -98,6 +115,7 @@ private:
     std::string wal_filename_;
     bool wal_sync_on_write_ = true;   // 压测开关:WAL Append 后是否 fsync,跨 WAL 轮换保持
     std::atomic<uint64_t> last_sequence_{1};
+    std::set<uint64_t> active_snapshots_;   // 活跃快照水位（mutex_ 保护）
 
     // 任务②:后台线程与同步原语
     std::thread bg_thread_;

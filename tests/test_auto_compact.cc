@@ -78,8 +78,12 @@ void TestAutoCompactionTriggers() {
     // compact 一次吃掉全部 L0:最终 L0 一定低于触发阈值,且 L1 有产物
     assert(l0 >= 0 && l0 < 4);
     assert(l1 >= 1);
-    // 盘上文件数 == L0 + L1(旧文件已被清理,没有孤儿)
-    assert(CountSstFiles() == l0 + l1);
+    // 盘上文件数 == 各层文件数之和(旧文件已被清理,没有孤儿)
+    int in_levels = 0;
+    for (int level = 0; level < VersionSet::kMaxLevel; ++level) {
+        in_levels += db->TEST_NumLevelFiles(level);
+    }
+    assert(CountSstFiles() == in_levels);
 
     for (int i = 0; i < kNumKeys; ++i) {
         std::string value;

@@ -26,6 +26,12 @@ public:
         size_t block_cache_capacity = 8 * 1024 * 1024;  // BlockCache 容量,0 = 关闭
         int bloom_bits_per_key = 10;  // 布隆过滤器位数/key,0 = 关闭(理论误判率 ~1%)
         std::string dbname = "/tmp/kv_db";
+        // 多级 Compaction 参数(对照 LevelDB):
+        //   L0 按文件数触发(kL0CompactionTrigger),L1..L6 按总字节触发:
+        //   level_max_bytes(L) = level_size_base * 10^(L-1)
+        //   每层输出按 max_file_size 切分成多个互不重叠的 SSTable。
+        size_t max_file_size = 2 * 1024 * 1024;
+        size_t level_size_base = 10 * 1024 * 1024;
     };
 
     static Status Open(const Options& options, std::unique_ptr<KVDB>* dbptr);
@@ -55,6 +61,9 @@ public:
     Status TEST_WaitForBackground();
     // 任务③测试辅助:查看某层当前的 SSTable 数量(用于断言自动 compaction 是否触发)
     int TEST_NumLevelFiles(int level);
+    // 多级 Compaction 测试辅助:查看某层文件元信息与总字节
+    std::vector<FileMetaData> TEST_LevelFiles(int level);
+    uint64_t TEST_LevelBytes(int level);
 
     Status CompactManually();
 
@@ -82,17 +91,26 @@ private:
     // file_number 由调用方(持锁时)提前分配,meta 为出参。
     Status WriteLevel0Table(SkipList* imm, uint64_t file_number, FileMetaData* meta);
 
-    // ===== Week 3 任务③:自动 Compaction =====
+    // ===== 多级 Compaction =====
     //
-    // L0 文件数达到 kL0CompactionTrigger 时,后台线程自动把所有 L0(加重叠 L1)
-    // 归并成一个 L1 文件 —— 就是 CompactManually 的自动化。
-    // 与 flush 共用一个后台线程,调度顺序:先刷 imm_(数据安全优先),再 compact。
+    // 调度(与 flush 共用一个后台线程,顺序:先刷 imm_ 保数据安全,再 compact):
+    //   L0 文件数 >= kL0CompactionTrigger → L0 全部 + 重叠 L1 → L1
+    //   L1..L5 总字节 > level_max_bytes(L) → 轮转选一个文件 + 重叠 L+1 → L+1
+    // 输出按 max_file_size 在 user_key 边界切分成多个互不重叠的 SSTable。
     //
-    // 调用前提:调用方已持 mutex_(*lock)。内部会在归并 IO 期间临时放锁,
-    // 让前台 Get/Put 正常跑;版本变更(AddFile/RemoveFile/删文件)重新持锁后原子提交。
+    // 调用前提:调用方已持 mutex_(*lock)。内部在归并 IO 期间放锁让前台正常跑,
+    // 版本变更(AddFile/RemoveFile/WriteSnapshot/删文件)重新持锁原子提交。
     // bg_compacting_ 标志:防止 CompactManually 与后台 compaction 撞车。
-    Status CompactL0ToL1Locked(std::unique_lock<std::mutex>* lock);
-    // 等待后台空闲(imm_ 为空且没有正在进行的 compaction)。前提:已持锁。
+    struct CompactionSpec {
+        int level = 0;                        // 输入层
+        std::vector<FileMetaData> inputs[2];  // [0]=输入层, [1]=输出层(level+1)
+    };
+    bool NeedsCompactionLocked() const;
+    uint64_t LevelBytesLocked(int level) const;
+    uint64_t LevelMaxBytesLocked(int level) const;
+    bool PickCompactionLocked(bool force_l0, CompactionSpec* spec);
+    Status RunCompactionLocked(std::unique_lock<std::mutex>* lock, bool force_l0 = false);
+    // 等待后台空闲(imm_ 为空、无正在进行的 compaction、无待办 compaction)。前提:已持锁。
     void WaitForIdleLocked(std::unique_lock<std::mutex>* lock);
 
     static constexpr int kL0CompactionTrigger = 4;  // 对照 LevelDB config::kL0_CompactionTrigger
@@ -125,6 +143,9 @@ private:
     uint64_t imm_log_number_ = 0;           // imm_ 对应的旧 WAL 文件号(落盘后凭它删文件)
     bool bg_compacting_ = false;            // 任务③:后台 compaction 进行中(前台手动 compact 要等它)
     Status bg_error_;                       // WAL 轮换失败等致命错误:非 ok 时写路径立即失败
+
+    // L1+ 轮转压缩游标:记录每层上次压缩到的 user_key,避免反复压最左端
+    std::string compaction_pointer_[VersionSet::kMaxLevel];
 
     std::unique_ptr<VersionSet> version_set_;
     // 注意声明顺序:block_cache_ 必须在 table_cache_ 之前。

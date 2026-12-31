@@ -12,7 +12,8 @@
 - **BlockCache**:线程安全 LRU,按字节计费,条目用 `shared_ptr<const std::string>` 共享(命中不拷数据块),key 设计为 `(file_number << 32) | block_offset`,Compaction 删文件时按文件驱逐
 - **TableCache**:SSTable 句柄缓存(索引 + 布隆常驻),`shared_ptr` 引用计数保证 Compaction 期间前台读不被中断
 - **VersionSet**:Manifest + CURRENT 指针原子切换,崩溃恢复只重放活跃 WAL,避免重复恢复
-- **自动 Compaction**:L0 文件数达阈值(4,对齐 LevelDB `kL0_CompactionTrigger`)时后台自动归并 L0→L1,多路归并去重 + tombstone 清理;与 flush 共用后台线程,手动/自动 compaction 互斥
+- **MVCC 快照读**:InternalKey `[user_key][~seq:8B][~type:1B]` 贯通 MemTable/SSTable,`GetSnapshot()` 只记 seq 水位不拷数据,`ReadOptions.snapshot` 跨层取 `seq <= snapshot` 的最大可见版本;Compaction 按 `min_active_snapshot` 保留旧版本
+- **多级 Compaction**:L0 文件数达阈值(4,对齐 LevelDB `kL0_CompactionTrigger`)触发 L0→L1;L1..L5 总字节超 `level_size_base * 10^(L-1)` 时按轮转游标选文件向下一层归并,输出按 `max_file_size` 在 user_key 边界切分成互不重叠的 SSTable;tombstone 只在最底层且无活跃快照时回收;与 flush 共用后台线程,手动/自动 compaction 互斥
 - **并发正确性**:SSTable 读盘用 `pread` 原子定位,前台 Get 与后台归并共享文件句柄无竞态
 - **基准测试**:内置 db_bench 风格 `bench_kv`,输出 ops/sec 与 p50/p99 延迟
 
@@ -33,16 +34,16 @@
                                ▼
                         ┌──────────────┐   后台线程 flush   ┌──────────────┐
                         │  Immutable   │ ────────────────▶ │ L0 SSTable   │
-                        │  (只读跳表)  │                    │ (有序表文件) │
+                        │  (只读跳表)  │                    │ (文件可重叠) │
                         └──────────────┘                    └──────────────┘
                                                                    │ L0 文件数 ≥ 4
                                                                    ▼ 自动 Compaction
                                                             ┌──────────────┐
-                                                            │ L1 SSTable   │
-                                                            │ (归并去重后) │
+                                                            │ L1 SSTable   │ ──▶ L2 ──▶ ... ──▶ L6
+                                                            │ (层内不重叠) │    按层容量 ×10 触发
                                                             └──────────────┘
 
-  读路径: MemTable → Immutable → L0 → L1
+  读路径: MemTable → Immutable → L0(新→旧) → L1 .. L6(二分定位),跨层取最大可见 seq
           每层先查布隆过滤器(可能在才读盘),数据块走 BlockCache
 
   元数据: VersionSet(Manifest + CURRENT) 记录各层文件清单、
@@ -55,14 +56,14 @@
 
 ```bash
 # 依赖:C++14、CMake ≥ 3.16、pthread,无第三方库
-# 引擎编成 kv_engine 静态库,11 个测试与 bench 都链接它
+# 引擎编成 kv_engine 静态库,13 个测试与 bench 都链接它
 # 编译选项:-Wall -Wextra(零告警)
 
 # 跑功能测试必须用 Debug 构建:
 # Release 下 -DNDEBUG 会禁掉 assert,测试会"假绿"
 cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug
 cmake --build build-debug -j$(nproc)
-ctest --test-dir build-debug --output-on-failure      # 11 个测试全部通过
+ctest --test-dir build-debug --output-on-failure      # 13 个测试全部通过
 
 # 并发/内存问题用消毒器跑(-DKV_SANITIZE=address|thread|undefined)
 cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DKV_SANITIZE=thread
@@ -75,7 +76,7 @@ cmake --build build-release -j$(nproc)
 ./build-release/bench_kv --num=200000
 ```
 
-测试清单(11 个):`skiplist` `write_batch` `wal` `sstable` `version_set` `kv_db` `lru_cache` `merging_iterator` `async_flush`(双 MemTable 异步落盘) `auto_compact`(自动 Compaction) `bloom_filter`。
+测试清单(13 个):`skiplist` `write_batch` `wal` `sstable` `version_set` `kv_db` `lru_cache` `merging_iterator` `async_flush`(双 MemTable 异步落盘) `auto_compact`(L0→L1 自动 Compaction) `bloom_filter` `snapshot`(MVCC 快照读) `multi_level_compaction`(多级级联/文件切分/tombstone 不复活/并发读/重开)。
 
 ## API 速览
 
@@ -102,6 +103,13 @@ db->Write(&batch);
 std::string value;
 db->Get("hello", &value);         // s.IsNotFound() 区分"不存在"与"出错"
 db->Delete("hello");
+
+uint64_t snap = db->GetSnapshot(); // 只记 seq 水位,不复制数据
+db->Put("hello", "new");
+KVDB::ReadOptions ro;
+ro.snapshot = snap;
+db->Get("hello", &value, ro);      // 仍读到 "world"
+db->ReleaseSnapshot(snap);
 ```
 
 ## Benchmark
@@ -183,27 +191,28 @@ kv_engine/
 │   ├── lru_cache.h          # BlockCache(线程安全 LRU)
 │   ├── merging_iterator.h   # 最小堆多路归并迭代器
 │   ├── version_set.h        # 版本管理(Manifest/CURRENT)
+│   ├── internal_key.h       # MVCC InternalKey 编解码与逐字段比较器
 │   └── iterator.h / slice.h / status.h
 ├── src/                     # 对应实现(9 个 .cc)
-└── tests/                   # 11 个测试
+└── tests/                   # 13 个测试
 ```
 
 ## 已知限制
 
-- 仅 L0/L1 两层,没有更深的 Level 与按层容量调度;写入持续放大时缺少 Write Stall 背压
+- L0 堆积时仍缺少 Write Stall 背压(LevelDB 按 pending 字节数节流写入)
 - 数据块未压缩(LevelDB 默认 Snappy)
 - BlockCache 为单个全局 LRU(一把锁),未做分片;也没有准入策略,小于工作集时实测是负优化(见「压测结果」)
 - 数据块没有 restart points,块内是线性扫描(约 100 entry/块),这是读路径主要的 CPU 开销
 - 布隆过滤器按整文件一个设计(LevelDB 按 2KB key 区间分片,大文件下更省内存)
-- 无 Snapshot 读(sequence number 已具备,未暴露一致性快照)
+- 空 value 与 Delete 共用同一表示,暂不支持存入空值
 - 嵌入式单机库;基于本项目 + 自研 RPC 框架的服务化封装(KvService,双层错误模型)在配套仓库
 
 ## 后续计划
 
 1. 数据块 restart points + 块内二分(微基准显示块内线性扫描是读路径主要开销)
-2. L2+ 多层与 Leveled 容量调度、L0 堆积时的 Write Stall 背压
+2. L0 堆积时的 Write Stall 背压 + Compaction 统计可观测性
 3. BlockCache 准入策略 + 分片;数据块 Snappy 压缩
-4. Snapshot 一致性读与迭代器全局视图
+4. 全局快照迭代器与 Range Scan 一致性视图
 5. 服务化形态下的端到端压测(RPC + KV 全链路)
 
 ## 作者

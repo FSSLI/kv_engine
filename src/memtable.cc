@@ -83,9 +83,15 @@ void SkipList::FindPrevNodes(const Slice& key, SkipListNode** prev) const {
     for (int level = max_height_.load(std::memory_order_acquire) - 1; level >= 0; --level) {
         auto* next = node->next_[level].load(std::memory_order_acquire);
 
-        while (next != nullptr && KeyIsLess(next->key, key)) {
+        bool less = next != nullptr &&
+                    (versioned_ ? CompareVersionedKey(next->key, key) < 0
+                                : KeyIsLess(next->key, key));
+        while (less) {
             node = next;
             next = node->next_[level].load(std::memory_order_acquire);
+            less = next != nullptr &&
+                   (versioned_ ? CompareVersionedKey(next->key, key) < 0
+                               : KeyIsLess(next->key, key));
         }
 
         prev[level] = node;
@@ -169,8 +175,9 @@ bool SkipList::GetVersion(const Slice& user_key,
                           uint64_t* found_seq,
                           ValueType* found_type) const {
     Iterator it(this);
-    // 以 user_key 为下界：第一个 InternalKey >= user_key 即该 key 的最大 seq 版本
-    it.Seek(user_key);
+    // 以 (user_key, seq=kMax) 为下界：第一个 >= 下界的 InternalKey
+    // 即该 user_key 的最大 seq 版本
+    it.Seek(Slice(InternalKeySeekLowerBound(user_key)));
     while (it.Valid()) {
         Slice ik = it.internal_key();
         if (ExtractUserKey(ik) != user_key) break;
@@ -226,15 +233,27 @@ SkipList::Iterator::Iterator(const SkipList* list)
     : list_(list), node_(nullptr) {}
 
 void SkipList::Iterator::Seek(const Slice& target) {
+    Slice seek_target = target;
+    std::string upgraded;
+    if (list_->versioned() && target.size() <= kInternalKeySuffixSize) {
+        upgraded = InternalKeySeekLowerBound(target);
+        seek_target = Slice(upgraded);
+    }
     auto* current = list_->head_;
 
     for (int level = list_->max_height_.load(std::memory_order_acquire) - 1; 
          level >= 0; --level) {
         auto* next = current->next_[level].load(std::memory_order_acquire);
 
-        while (next != nullptr && KeyIsLess(next->key, target)) {
+        bool less = next != nullptr &&
+                    (list_->versioned() ? CompareVersionedKey(next->key, seek_target) < 0
+                                        : KeyIsLess(next->key, seek_target));
+        while (less) {
             current = next;
             next = current->next_[level].load(std::memory_order_acquire);
+            less = next != nullptr &&
+                   (list_->versioned() ? CompareVersionedKey(next->key, seek_target) < 0
+                                       : KeyIsLess(next->key, seek_target));
         }
     }
 

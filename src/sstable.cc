@@ -122,9 +122,12 @@ Status SSTableBuilder::AddEntry(const Slice& entry_key,
         return Status::InvalidArgument("SSTable already finished");
     }
 
-    // 新增：SSTable 要求 entry key 严格按字典序递增
-    // （MVCC 格式下字节序即 (user_key ASC, seq DESC, type DESC)）
-    if (num_entries_ > 0 && entry_key.compare(Slice(last_key_)) <= 0) {
+    // 新增：SSTable 要求 entry key 严格递增（MVCC 格式用 InternalKeyComparator，
+    // 不能直接用字节序：user_key 互为前缀时字节序会破坏字典序）
+    bool increasing = num_entries_ == 0 ||
+                      (versioned_ ? CompareVersionedKey(entry_key, Slice(last_key_)) > 0
+                                  : entry_key.compare(Slice(last_key_)) > 0);
+    if (!increasing) {
         return Status::InvalidArgument(
             "keys must be added in strict sorted order");
     }
@@ -472,7 +475,15 @@ Status SSTable::FindBlock(const Slice& key, uint64_t* offset, uint64_t* size) co
         return Status::NotFound("no blocks");
     }
 
-    // lower_bound: 第一个 last_key >= key 的 block
+    // lower_bound: 第一个 last_key >= 查找下界的 block
+    // MVCC 文件用 InternalKey 下界 (user_key, seq=kMax)，与 index 的 last_key
+    // 统一走 CompareVersionedKey，避免 user_key 前缀混淆
+    std::string seek_key;
+    Slice target_key = key;
+    if (versioned_) {
+        seek_key = InternalKeySeekLowerBound(key);
+        target_key = Slice(seek_key);
+    }
     int left = 0;
     int right = static_cast<int>(index_entries_.size()) - 1;
     int target = static_cast<int>(index_entries_.size()) - 1;
@@ -480,7 +491,9 @@ Status SSTable::FindBlock(const Slice& key, uint64_t* offset, uint64_t* size) co
     while (left <= right) {
         int mid = left + (right - left) / 2;
         const Slice mid_key(index_entries_[mid].last_key);
-        if (key.compare(mid_key) <= 0) {
+        int cmp = versioned_ ? CompareVersionedKey(mid_key, target_key)
+                             : mid_key.compare(key);
+        if (cmp >= 0) {
             target = mid;
             right = mid - 1;
         } else {
@@ -619,6 +632,13 @@ void SSTable::Iterator::Seek(const Slice& target) {
         return;
     }
 
+    std::string seek_key;
+    Slice target_key = target;
+    if (table_->versioned_ && target.size() <= kInternalKeySuffixSize) {
+        seek_key = InternalKeySeekLowerBound(target);
+        target_key = Slice(seek_key);
+    }
+
     int left = 0;
     int right = static_cast<int>(table_->index_entries_.size()) - 1;
     int target_block = static_cast<int>(table_->index_entries_.size()) - 1;
@@ -626,7 +646,9 @@ void SSTable::Iterator::Seek(const Slice& target) {
     while (left <= right) {
         int mid = left + (right - left) / 2;
         Slice mid_key(table_->index_entries_[mid].last_key);
-        if (target.compare(mid_key) <= 0) {
+        int cmp = table_->versioned_ ? CompareVersionedKey(mid_key, target_key)
+                                     : target.compare(mid_key);
+        if (cmp <= 0) {
             target_block = mid;
             right = mid - 1;
         } else {
@@ -641,7 +663,7 @@ void SSTable::Iterator::Seek(const Slice& target) {
         return;
     }
 
-    SeekInBlock(target);
+    SeekInBlock(target_key);
 }
 
 void SSTable::Iterator::SeekInBlock(const Slice& target) {
@@ -651,7 +673,8 @@ void SSTable::Iterator::SeekInBlock(const Slice& target) {
 
     while (left <= right) {
         int mid = left + (right - left) / 2;
-        int cmp = entries_[mid].key.compare(target);
+        int cmp = table_->versioned_ ? CompareVersionedKey(entries_[mid].key, target)
+                                     : entries_[mid].key.compare(target);
         if (cmp < 0) {
             left = mid + 1;
         } else {
@@ -660,14 +683,17 @@ void SSTable::Iterator::SeekInBlock(const Slice& target) {
         }
     }
 
-    if (result < static_cast<int>(entries_.size()) && 
-        entries_[result].key.compare(target) >= 0) {
-        current_index_ = result;
-        valid_ = true;
-    } else {
-        current_index_ = entries_.size();
-        valid_ = false;
+    if (result < static_cast<int>(entries_.size())) {
+        int cmp = table_->versioned_ ? CompareVersionedKey(entries_[result].key, target)
+                                     : entries_[result].key.compare(target);
+        if (cmp >= 0) {
+            current_index_ = result;
+            valid_ = true;
+            return;
+        }
     }
+    current_index_ = entries_.size();
+    valid_ = false;
 }
 
 void SSTable::Iterator::Next() {

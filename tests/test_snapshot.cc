@@ -46,13 +46,15 @@ void TestInternalKeyOrder() {
     assert(ExtractSequence(k1_del) == 3);
     assert(ExtractValueType(k1_del) == kTypeDeletion);
 
-    // 字节序即 (user_key ASC, seq DESC)
-    assert(k1_del.compare(k1_v2) < 0);
-    assert(k1_v2.compare(k1) < 0);
-    assert(k1.compare(k2) < 0);
     assert(CompareInternalKey(k1_del, k1_v2) < 0);
     assert(CompareInternalKey(k1_v2, k1) < 0);
     assert(CompareInternalKey(k1, k2) < 0);
+
+    // 前缀陷阱：user_key 互为前缀时，裸字节序会把 "key1" 排到 "key10" 后面
+    std::string p1 = EncodeInternalKey("key1", 1, kTypeValue);
+    std::string p10 = EncodeInternalKey("key10", 1, kTypeValue);
+    assert(p1.compare(p10) > 0);                     // 裸字节序错误
+    assert(CompareInternalKey(p1, p10) < 0);         // 比较器纠正
 
     std::cout << "  PASS: internal key encoding and ordering" << std::endl;
 }

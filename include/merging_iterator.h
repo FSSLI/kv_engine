@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include "iterator.h"
+#include "internal_key.h"
 
 namespace kv {
 
@@ -32,9 +33,10 @@ private:
 
     struct Compare {
         bool operator()(const HeapItem& a, const HeapItem& b) const {
-            // 版本化数据下 InternalKey 字节序即 (user_key ASC, seq DESC)，
-            // 同一 user_key 的最新版本自然先出堆，不再依赖文件传入顺序
-            int cmp = Slice(a.internal_key).compare(Slice(b.internal_key));
+            // 版本化数据按 (user_key ASC, seq DESC) 比较，
+            // 同一 user_key 的最新版本自然先出堆，不再依赖文件传入顺序；
+            // 兼容 v1 裸 user_key 与 v2 InternalKey 混排
+            int cmp = CompareVersionedKey(Slice(a.internal_key), Slice(b.internal_key));
             if (cmp != 0) {
                 // 最小堆：key 字典序大的优先级低（沉底）
                 return cmp > 0;
